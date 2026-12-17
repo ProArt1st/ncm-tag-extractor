@@ -1,13 +1,21 @@
-"""EBU R128 (ReplayGain 2.0) loudness and True Peak calculation & tagging."""
+"""EBU R128 (ReplayGain 2.0) loudness and True Peak calculation & tagging.
+
+Uses libsndfile (via ctypes, no NumPy required) for FLAC/MP3 decoding and
+pyebur128 (libebur128, the same C engine as rsgain) for ITU-R BS.1770-4
+loudness and 4x oversampled True Peak measurement.
+"""
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import math
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-import av
+import pyebur128
 from mutagen.flac import FLAC
 from mutagen.id3 import ID3, TXXX, ID3NoHeaderError
 
@@ -21,6 +29,108 @@ TAG_TRACK_PEAK = "REPLAYGAIN_TRACK_PEAK"
 TAG_ALBUM_GAIN = "REPLAYGAIN_ALBUM_GAIN"
 TAG_ALBUM_PEAK = "REPLAYGAIN_ALBUM_PEAK"
 
+_SFM_READ = 0x10
+_READ_CHUNK_FRAMES = 65536
+
+
+class _SFInfo(ctypes.Structure):
+    _fields_ = [
+        ("frames", ctypes.c_int64),
+        ("samplerate", ctypes.c_int),
+        ("channels", ctypes.c_int),
+        ("format", ctypes.c_int),
+        ("sections", ctypes.c_int),
+        ("seekable", ctypes.c_int),
+    ]
+
+
+_SNDFILE_LIB: ctypes.CDLL | None = None
+
+
+def _find_libsndfile_paths() -> list[Path]:
+    """Locate bundled libsndfile shared library across source & PyInstaller modes."""
+    search_dirs: list[Path] = []
+
+    try:
+        import _soundfile_data  # type: ignore[import-not-found]
+
+        for p in getattr(_soundfile_data, "__path__", []):
+            search_dirs.append(Path(p))
+    except Exception:
+        pass
+
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        search_dirs.append(Path(meipass) / "_soundfile_data")
+
+    if sys.platform == "win32":
+        exts = (".dll",)
+    elif sys.platform == "darwin":
+        exts = (".dylib",)
+    else:
+        exts = (".so",)
+
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for entry in sorted(d.iterdir()):
+            if not entry.is_file():
+                continue
+            name_low = entry.name.lower()
+            if "sndfile" in name_low and any(ext in name_low for ext in exts):
+                rp = entry.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    candidates.append(rp)
+    return candidates
+
+
+def _get_libsndfile() -> ctypes.CDLL:
+    """Load and configure libsndfile via ctypes (cached singleton)."""
+    global _SNDFILE_LIB
+    if _SNDFILE_LIB is not None:
+        return _SNDFILE_LIB
+
+    lib: ctypes.CDLL | None = None
+    last_err: Exception | None = None
+
+    for candidate in _find_libsndfile_paths():
+        try:
+            lib = ctypes.CDLL(str(candidate))
+            break
+        except OSError as exc:
+            last_err = exc
+
+    if lib is None:
+        sys_lib = ctypes.util.find_library("sndfile")
+        if sys_lib:
+            try:
+                lib = ctypes.CDLL(sys_lib)
+            except OSError as exc:
+                last_err = exc
+
+    if lib is None:
+        detail = f" ({last_err})" if last_err else ""
+        raise RuntimeError(f"无法加载 libsndfile 音频解码库{detail}，请确认已安装 soundfile 依赖。")
+
+    lib.sf_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(_SFInfo)]
+    lib.sf_open.restype = ctypes.c_void_p
+    if hasattr(lib, "sf_wchar_open"):
+        lib.sf_wchar_open.argtypes = [ctypes.c_wchar_p, ctypes.c_int, ctypes.POINTER(_SFInfo)]
+        lib.sf_wchar_open.restype = ctypes.c_void_p
+    lib.sf_readf_double.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_int64]
+    lib.sf_readf_double.restype = ctypes.c_int64
+    lib.sf_close.argtypes = [ctypes.c_void_p]
+    lib.sf_close.restype = ctypes.c_int
+    if hasattr(lib, "sf_strerror"):
+        lib.sf_strerror.argtypes = [ctypes.c_void_p]
+        lib.sf_strerror.restype = ctypes.c_char_p
+
+    _SNDFILE_LIB = lib
+    return lib
+
 
 @dataclass
 class TrackAnalysis:
@@ -30,35 +140,7 @@ class TrackAnalysis:
     loudness_lufs: float | None
     track_gain_db: float
     track_peak: float
-    momentary_blocks: list[float]
-
-
-def compute_integrated_loudness(momentary_blocks: Sequence[float]) -> float | None:
-    """Compute ITU-R BS.1770-4 / EBU R128 integrated loudness from 400ms momentary blocks.
-
-    Can be applied to a single track's blocks or the concatenation of all tracks'
-    blocks in an album to obtain standard EBU R128 album loudness.
-    """
-    # Stage 1: Absolute gate (> -70.0 LUFS)
-    abs_blocks = [m for m in momentary_blocks if m > -70.0]
-    if not abs_blocks:
-        return None
-
-    z_abs = sum(10.0 ** ((m + 0.691) / 10.0) for m in abs_blocks) / len(abs_blocks)
-    if z_abs <= 0.0:
-        return None
-
-    # Stage 2: Relative gate (-10.0 LU below Stage 1 loudness)
-    gamma_r = -0.691 + 10.0 * math.log10(z_abs) - 10.0
-    rel_blocks = [m for m in abs_blocks if m > gamma_r]
-    if not rel_blocks:
-        return None
-
-    z_rel = sum(10.0 ** ((m + 0.691) / 10.0) for m in rel_blocks) / len(rel_blocks)
-    if z_rel <= 0.0:
-        return None
-
-    return -0.691 + 10.0 * math.log10(z_rel)
+    ebur128_state: pyebur128.R128State
 
 
 def format_gain(gain_db: float) -> str:
@@ -73,93 +155,62 @@ def format_peak(peak: float) -> str:
     return f"{max(0.0, peak):.6f}"
 
 
+def _clean_loudness(value: float) -> float | None:
+    """Return finite loudness in LUFS, or None for silent / ungated audio."""
+    if not math.isfinite(value) or value <= -70.0:
+        return None
+    return value
+
+
 def analyze_track(path: Path) -> TrackAnalysis:
-    """Decode an audio file once with PyAV and compute EBU R128 loudness & 4x True Peak."""
-    graph = av.filter.Graph()
-    momentary_blocks: list[float] = []
-    last_peak_db = -math.inf
+    """Decode an audio file once with libsndfile and measure EBU R128 + True Peak."""
+    lib = _get_libsndfile()
+    info = _SFInfo()
 
-    with av.open(str(path)) as container:
-        if not container.streams.audio:
-            raise ValueError(f"未找到音频流: {path.name}")
+    if sys.platform == "win32" and hasattr(lib, "sf_wchar_open"):
+        handle = lib.sf_wchar_open(str(path), _SFM_READ, ctypes.byref(info))
+    else:
+        handle = lib.sf_open(os.fsencode(path), _SFM_READ, ctypes.byref(info))
 
-        stream = container.streams.audio[0]
-        sr = stream.codec_context.sample_rate or 48000
-        # ITU-R BS.1770-4 True Peak requires at least 4x oversampling (>= 192 kHz)
-        tp_sr = sr * 4 if sr < 192000 else sr
+    if not handle:
+        err_detail = ""
+        if hasattr(lib, "sf_strerror"):
+            raw_msg = lib.sf_strerror(None)
+            if raw_msg:
+                err_detail = f": {raw_msg.decode('utf-8', errors='replace')}"
+        raise ValueError(f"无法解码音频文件 {path.name}{err_detail}")
 
-        abuf = graph.add_abuffer(template=stream)
-        asplit = graph.add("asplit", "2")
+    try:
+        if info.channels <= 0 or info.samplerate <= 0:
+            raise ValueError(f"无效音频参数 (ch={info.channels}, sr={info.samplerate}): {path.name}")
 
-        # Branch 0: EBU R128 loudness (400ms momentary blocks emitted every 100ms)
-        ebur = graph.add("ebur128", "metadata=1")
-        sink_ebur = graph.add("abuffersink")
+        mode = pyebur128.MeasurementMode.MODE_I | pyebur128.MeasurementMode.MODE_TRUE_PEAK
+        state = pyebur128.R128State(info.channels, info.samplerate, mode)
 
-        # Branch 1: Unclipped float 4x oversampling -> exact 6-decimal True Peak
-        aformat = graph.add("aformat", "sample_fmts=fltp")
-        aresamp = graph.add("aresample", f"osr={tp_sr}:filter_size=48")
-        astats = graph.add(
-            "astats",
-            "metadata=1:reset=0:measure_perchannel=none:measure_overall=Peak_level",
-        )
-        sink_peak = graph.add("abuffersink")
+        buf = (ctypes.c_double * (_READ_CHUNK_FRAMES * info.channels))()
+        mv = memoryview(buf)
 
-        abuf.link_to(asplit)
-        asplit.link_to(ebur, 0, 0)
-        ebur.link_to(sink_ebur)
+        while True:
+            read_frames = lib.sf_readf_double(handle, buf, _READ_CHUNK_FRAMES)
+            if read_frames <= 0:
+                break
+            state.add_frames(mv[: read_frames * info.channels], read_frames)
+    finally:
+        lib.sf_close(handle)
 
-        asplit.link_to(aformat, 1, 0)
-        aformat.link_to(aresamp)
-        aresamp.link_to(astats)
-        astats.link_to(sink_peak)
-
-        graph.configure()
-
-        def drain() -> None:
-            nonlocal last_peak_db
-            while True:
-                try:
-                    out_frame = sink_ebur.pull()
-                    md = out_frame.metadata
-                    if md:
-                        mv = md.get("lavfi.r128.M")
-                        if mv is not None:
-                            m = float(mv)
-                            if not math.isnan(m) and not math.isinf(m):
-                                momentary_blocks.append(m)
-                except (av.BlockingIOError, av.EOFError):
-                    break
-
-            while True:
-                try:
-                    out_frame = sink_peak.pull()
-                    md = out_frame.metadata
-                    if md:
-                        pv = md.get("lavfi.astats.Overall.Peak_level")
-                        if pv is not None and pv != "-inf":
-                            val = float(pv)
-                            if not math.isnan(val) and not math.isinf(val):
-                                last_peak_db = val
-                except (av.BlockingIOError, av.EOFError):
-                    break
-
-        for frame in container.decode(stream):
-            abuf.push(frame)
-            drain()
-
-        abuf.push(None)
-        drain()
-
-    loudness = compute_integrated_loudness(momentary_blocks)
+    raw_loudness = float(pyebur128.get_loudness_global(state))
+    loudness = _clean_loudness(raw_loudness)
     track_gain_db = (REFERENCE_LOUDNESS_LUFS - loudness) if loudness is not None else 0.0
-    track_peak = (10.0 ** (last_peak_db / 20.0)) if last_peak_db > -math.inf else 0.0
+    track_peak = max(float(pyebur128.get_true_peak(state, ch)) for ch in range(info.channels))
+    if not math.isfinite(track_peak) or track_peak < 0.0:
+        track_peak = 0.0
 
     return TrackAnalysis(
         path=path,
         loudness_lufs=loudness,
         track_gain_db=track_gain_db,
         track_peak=track_peak,
-        momentary_blocks=momentary_blocks,
+        ebur128_state=state,
     )
 
 
@@ -456,15 +507,15 @@ def process_replaygain_for_outputs(
         if _is_cancelled() or not analyses:
             continue
 
-        # Compute EBU R128 Album Loudness by combining all tracks' 400ms momentary blocks
+        # Compute EBU R128 Album Loudness using native libebur128 global_multiple
         if len(analyses) == 1:
             album_gain_db = analyses[0].track_gain_db
             album_peak = analyses[0].track_peak
         else:
-            combined_blocks: list[float] = []
-            for a in analyses:
-                combined_blocks.extend(a.momentary_blocks)
-            album_loudness = compute_integrated_loudness(combined_blocks)
+            raw_album_loudness = float(
+                pyebur128.get_loudness_global_multiple([a.ebur128_state for a in analyses])
+            )
+            album_loudness = _clean_loudness(raw_album_loudness)
             album_gain_db = (
                 (REFERENCE_LOUDNESS_LUFS - album_loudness) if album_loudness is not None else 0.0
             )

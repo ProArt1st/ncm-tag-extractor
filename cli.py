@@ -32,7 +32,7 @@ from core.replaygain import (
     read_replaygain_tags,
 )
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 CLI_SUBCOMMANDS = {"convert", "replaygain", "rg", "inspect"}
 CLI_TOP_FLAGS = {"-h", "--help", "-V", "--version"}
