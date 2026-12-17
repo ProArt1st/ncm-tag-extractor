@@ -22,8 +22,38 @@
 
 前往 [Releases](https://github.com/ProArt1st/ncm-tag-extractor/releases) 页面下载对应系统的压缩包：
 
-- **Windows 用户**：下载 `NCMTagExtractor-Windows-x86_64.zip`，解压后双击运行即可。
-- **Linux 用户**：下载 `NCMTagExtractor-Linux-x86_64.zip`，解压后赋予 AppImage 执行权限（`chmod +x *.AppImage`），双击即可运行。
+- **Windows 用户**：下载 `NCMTagExtractor-Windows-x86_64.zip`，解压后包含两个文件：
+  - `NCMTagExtractor-Windows-x86_64.exe`：图形界面版，双击运行（无黑框）；
+  - `NCMTagExtractor-CLI-Windows-x86_64.exe`：纯命令行版，供终端、脚本或 AI 直接调用。
+- **Linux 用户**：下载 `NCMTagExtractor-Linux-x86_64.zip`，解压后赋予 AppImage 执行权限（`chmod +x *.AppImage`），单个文件同时支持图形界面与纯命令行。
+
+---
+
+## 纯命令行用法（CLI / 适合脚本与 AI 调用）
+
+所有命令均提供完整中文 `--help`，并支持 `--json` 结构化输出（日志走 `stderr`，最终 JSON 走 `stdout`）及标准退出码（`0` 成功 / `1` 存在失败 / `2` 参数错误或无匹配文件）。
+
+```bash
+# 查看完整帮助（不同平台的可执行文件替换命令前缀即可）
+# 源码运行:   python cli.py --help  或  python main.py --help
+# Linux 打包: ./NCMTagExtractor-Linux-x86_64.AppImage --help
+# Win 打包:   .\NCMTagExtractor-CLI-Windows-x86_64.exe --help
+
+# 1. 转换 NCM / 补全元数据 + 自动计算 ReplayGain 2.0，并输出 JSON
+python cli.py convert ./tests -o ./output --json
+
+# 2. 仅预检待处理文件（不修改任何文件）
+python cli.py convert ./tests --after "2026-06-02 00:00:00" --dry-run --json
+
+# 3. 复用 config.json 设置执行增量转换并自动更新时间戳
+python cli.py convert --use-config --update-mtime
+
+# 4. 单独给已有 FLAC/MP3 计算 ReplayGain 2.0（同输出目录同专辑自动合并计算）
+python cli.py replaygain ./output --json
+
+# 5. 查看 NCM / FLAC / MP3 当前元数据与 ReplayGain 标签
+python cli.py inspect ./output --json
+```
 
 ---
 
@@ -53,8 +83,8 @@ pip install pyinstaller
 python scripts/build.py
 ```
 
-- 在 Windows 下运行会生成 `.exe` 绿色单文件；
-- 在 Linux 下运行会生成标准 `.AppImage` 单文件；
+- 在 Windows 下运行会生成 GUI 版（`NCMTagExtractor-Windows-x86_64.exe`）与纯命令行版（`NCMTagExtractor-CLI-Windows-x86_64.exe`）两个单文件；
+- 在 Linux 下运行会生成标准单文件 `.AppImage`（同时支持 GUI 与 CLI）；
 - 打包产物均位于 `dist/` 目录。
 
 ---

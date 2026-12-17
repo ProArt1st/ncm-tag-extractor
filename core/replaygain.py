@@ -5,7 +5,7 @@ import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 import av
 from mutagen.flac import FLAC
@@ -292,11 +292,40 @@ def write_replaygain_tags(
             pass
 
 
+def read_replaygain_tags(path: Path) -> dict[str, str]:
+    """Read standard ReplayGain 2.0 tags from a FLAC or MP3 file header."""
+    wanted = {TAG_TRACK_GAIN, TAG_TRACK_PEAK, TAG_ALBUM_GAIN, TAG_ALBUM_PEAK}
+    found: dict[str, str] = {}
+    ext = path.suffix.lower()
+    try:
+        if ext == ".flac":
+            audio = FLAC(path)
+            for k, v_list in audio.items():
+                ku = k.upper()
+                if ku in wanted and v_list:
+                    found[ku] = str(v_list[0]).strip()
+        elif ext == ".mp3":
+            try:
+                tags = ID3(path)
+            except ID3NoHeaderError:
+                return found
+            for frame_key, frame in tags.items():
+                if frame_key.startswith("TXXX:"):
+                    desc = str(getattr(frame, "desc", "")).upper()
+                    if desc in wanted and getattr(frame, "text", None):
+                        found[desc] = str(frame.text[0]).strip()
+    except Exception:
+        pass
+    return found
+
+
 def process_replaygain_for_outputs(
     converted_outputs: Sequence[Path],
     cancel_check: Callable[[], bool] | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     log_cb: Callable[[str, str], None] | None = None,
+    preserve_all_mtime: bool = False,
+    details_out: dict[str, Any] | None = None,
 ) -> tuple[int, int]:
     """Scan output directories for matching albums and compute/write ReplayGain 2.0 tags.
 
@@ -380,6 +409,8 @@ def process_replaygain_for_outputs(
     analyzed_count = 0
     updated_count = 0
     error_count = 0
+    album_records: list[dict[str, Any]] = []
+    standalone_records: list[dict[str, Any]] = []
 
     if progress_cb:
         progress_cb(0, total_tracks_to_analyze, "计算 ReplayGain 中...")
@@ -440,6 +471,7 @@ def process_replaygain_for_outputs(
             album_peak = max(a.track_peak for a in analyses)
 
         album_written = 0
+        album_tracks_info: list[dict[str, Any]] = []
         for a in analyses:
             is_past_file = a.path not in newly_converted
             try:
@@ -449,10 +481,17 @@ def process_replaygain_for_outputs(
                     track_peak=a.track_peak,
                     album_gain_db=album_gain_db,
                     album_peak=album_peak,
-                    preserve_mtime=is_past_file,
+                    preserve_mtime=(preserve_all_mtime or is_past_file),
                 )
                 album_written += 1
                 updated_count += 1
+                album_tracks_info.append({
+                    "path": str(a.path),
+                    "name": a.path.name,
+                    "existing_in_output_dir": is_past_file,
+                    "track_gain": format_gain(a.track_gain_db),
+                    "track_peak": format_peak(a.track_peak),
+                })
                 past_tag = " [目录已有]" if is_past_file else ""
                 _log(
                     f"  [ReplayGain] {a.path.name}{past_tag} -> "
@@ -462,6 +501,17 @@ def process_replaygain_for_outputs(
             except Exception as exc:
                 error_count += 1
                 _log(f"[ReplayGain] 写入标签失败: {a.path.name} ({exc})", "warning")
+
+        album_records.append({
+            "output_dir": str(out_dir),
+            "album_artist": artist_disp,
+            "album": album_disp,
+            "track_count": len(unique_files),
+            "existing_count": existing_count,
+            "album_gain": format_gain(album_gain_db),
+            "album_peak": format_peak(album_peak),
+            "tracks": album_tracks_info,
+        })
 
         _log(
             f"[ReplayGain] 专辑「{label}」({album_written}/{len(unique_files)} 首{extra_hint}) -> "
@@ -482,9 +532,15 @@ def process_replaygain_for_outputs(
                 track_peak=a.track_peak,
                 album_gain_db=None,
                 album_peak=None,
-                preserve_mtime=False,
+                preserve_mtime=preserve_all_mtime,
             )
             updated_count += 1
+            standalone_records.append({
+                "path": str(a.path),
+                "name": a.path.name,
+                "track_gain": format_gain(a.track_gain_db),
+                "track_peak": format_peak(a.track_peak),
+            })
             _log(
                 f"[ReplayGain] 单曲(无专辑) {a.path.name} -> "
                 f"单曲 {format_gain(a.track_gain_db)} (峰值 {format_peak(a.track_peak)})",
@@ -500,5 +556,11 @@ def process_replaygain_for_outputs(
                 total_tracks_to_analyze,
                 f"计算 ReplayGain ({analyzed_count}/{total_tracks_to_analyze}): {f.name}",
             )
+
+    if details_out is not None:
+        details_out["albums"] = album_records
+        details_out["standalone_tracks"] = standalone_records
+        details_out["updated"] = updated_count
+        details_out["errors"] = error_count
 
     return updated_count, error_count

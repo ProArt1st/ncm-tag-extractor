@@ -19,6 +19,15 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 DIST_DIR = ROOT_DIR / "dist"
 BUILD_DIR = ROOT_DIR / "build"
 APP_NAME = "NCMTagExtractor"
+CLI_APP_NAME = "NCMTagExtractor-CLI"
+
+
+def _resolve_pyinstaller_bin() -> str:
+    return shutil.which("pyinstaller") or (
+        str(ROOT_DIR / ".venv" / "bin" / "pyinstaller")
+        if (ROOT_DIR / ".venv" / "bin" / "pyinstaller").is_file()
+        else "pyinstaller"
+    )
 
 
 def clean_previous_builds() -> None:
@@ -38,11 +47,7 @@ def build_pyinstaller_binary() -> Path:
     print("[BUILD] 正在使用 PyInstaller 打包应用二进制...")
 
     system = platform.system()
-    pyinstaller_bin = shutil.which("pyinstaller") or (
-        str(ROOT_DIR / ".venv" / "bin" / "pyinstaller")
-        if (ROOT_DIR / ".venv" / "bin" / "pyinstaller").is_file()
-        else "pyinstaller"
-    )
+    pyinstaller_bin = _resolve_pyinstaller_bin()
 
     cmd = [
         pyinstaller_bin,
@@ -54,6 +59,7 @@ def build_pyinstaller_binary() -> Path:
         "--collect-all", "Crypto",
         "--collect-all", "httpx",
         "--collect-all", "av",
+        "--hidden-import", "cli",
         "--hidden-import", "core.config",
         "--hidden-import", "core.replaygain",
         "--hidden-import", "core",
@@ -102,6 +108,46 @@ def build_pyinstaller_binary() -> Path:
 
     print(f"[SUCCESS] 二进制打包成功: {binary_path} ({binary_path.stat().st_size / (1024*1024):.2f} MB)")
     return binary_path
+
+
+def build_windows_cli_binary() -> Path:
+    """Build standalone Windows console CLI binary (excludes PySide6/GUI)."""
+    print("[BUILD] 正在使用 PyInstaller 打包 Windows 纯命令行 CLI 二进制...")
+    pyinstaller_bin = _resolve_pyinstaller_bin()
+    target_name = f"{CLI_APP_NAME}-Windows-x86_64"
+
+    cmd = [
+        pyinstaller_bin,
+        "--name", target_name,
+        "--console",
+        "--onefile",
+        "--clean",
+        "--collect-all", "mutagen",
+        "--collect-all", "Crypto",
+        "--collect-all", "httpx",
+        "--collect-all", "av",
+        "--hidden-import", "core",
+        "--hidden-import", "core.config",
+        "--hidden-import", "core.replaygain",
+        "--exclude-module", "PySide6",
+        "--exclude-module", "shiboken6",
+        "--exclude-module", "gui",
+        "cli.py",
+    ]
+
+    print("[CMD] 执行命令:", " ".join(cmd))
+    res = subprocess.run(cmd, cwd=str(ROOT_DIR))
+    if res.returncode != 0:
+        print("[ERROR] Windows CLI 打包失败！", file=sys.stderr)
+        sys.exit(res.returncode)
+
+    cli_binary = DIST_DIR / f"{target_name}.exe"
+    if not cli_binary.is_file():
+        print(f"[ERROR] 未找到生成的 Windows CLI 文件: {cli_binary}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"[SUCCESS] Windows CLI 单文件生成成功: {cli_binary} ({cli_binary.stat().st_size / (1024*1024):.2f} MB)")
+    return cli_binary
 
 
 def create_linux_appdir(binary_path: Path) -> Path:
@@ -186,7 +232,8 @@ def main() -> None:
                 win_binary.unlink()
             binary_path.rename(win_binary)
             binary_path = win_binary
-        print(f"[SUCCESS] Windows 单文件免安装绿色版生成成功: {binary_path}")
+        print(f"[SUCCESS] Windows GUI 单文件免安装绿色版生成成功: {binary_path}")
+        build_windows_cli_binary()
 
 
 if __name__ == "__main__":

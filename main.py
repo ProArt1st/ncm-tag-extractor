@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""Desktop application entry point for NCM Tag Extractor."""
+"""Desktop & CLI entry point for NCM Tag Extractor."""
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication
-
-from core.config import get_default_config_path
-from gui.main_window import MainWindow
-
 
 def main() -> int:
+    # Dispatch to pure headless CLI BEFORE importing PySide6/Qt
+    from cli import main as cli_main
+    from cli import should_use_cli
+
+    if should_use_cli(sys.argv[1:]):
+        return cli_main(sys.argv[1:])
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    from core.config import get_default_config_path
+    from gui.main_window import MainWindow
+
     # Enable modern Linux desktop portal (native KDE Dolphin / GNOME Nautilus)
     if sys.platform.startswith("linux"):
         import os
