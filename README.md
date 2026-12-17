@@ -9,6 +9,7 @@
 ## 主要功能
 
 - **格式转换与标签补全**：将 `.ncm` 文件解密为通用的 `.flac` 或 `.mp3`，自动联网补齐封面海报、双语歌词、多位艺术家、专辑等完整元数据（也支持纯离线解密）。
+- **响度增益 (ReplayGain 2.0)**：基于 EBU R128（-18 LUFS）算法与 True Peak 自动计算单曲增益与专辑增益，并自动扫描输出目录内同“专辑艺术家 + 专辑”的历史曲目合并重算专辑增益（保留旧文件时间戳）。
 - **时间过滤与增量转换**：可以指定时间节点，只转换该时间之后新下载的文件；支持在“本地时间”与“UTC时间”之间自由切换，避免跨系统或跨分区导致的时区偏差；转换后可自动更新时间戳。
 - **预检清单与失败重试**：
   - 点击“预检清单”可在转换前搜索、按格式筛选并查看待处理文件；
@@ -68,6 +69,7 @@ python scripts/build.py
   "output_dir": "",
   "recursive": true,
   "enrich_netease": true,
+  "enable_replaygain": true,
   "sort_by": "name",
   "enable_mtime_filter": false,
   "process_after_mtime": "2026-06-02 11:31:48",
@@ -81,6 +83,7 @@ python scripts/build.py
 - `output_dir`：转换后的输出目录（留空表示直接输出到原音频所在目录）；
 - `recursive`：是否递归扫描子文件夹；
 - `enrich_netease`：是否联网补全网易云元数据，设为 false 则为离线解密；
+- `enable_replaygain`：是否启用 EBU R128 (ReplayGain 2.0 / True Peak) 单曲与专辑增益计算（默认开启）；
 - `sort_by`：排序方式（`name` 文件名升序、`mtime` 时间旧到新、`mtime_desc` 时间新到旧）；
 - `enable_mtime_filter`：是否启用时间节点过滤；
 - `process_after_mtime`：记录的时间节点；

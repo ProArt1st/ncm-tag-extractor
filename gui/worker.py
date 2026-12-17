@@ -22,6 +22,7 @@ class ConvertWorker(QThread):
 
     sig_batch_start = Signal(int)  # total count
     sig_item_update = Signal(dict, int, int, str)  # item_info, completed_count, total_count, log_msg
+    sig_phase_progress = Signal(str, int, int)  # status_text, current, total
     sig_log = Signal(str, str)  # message, level ("info", "success", "warning", "error")
     sig_batch_finished = Signal(int, int, list)  # success_count, total_count, failed_items
 
@@ -30,6 +31,7 @@ class ConvertWorker(QThread):
         files: list[Path],
         output_dir: Path | None = None,
         enrich_netease: bool = True,
+        enable_replaygain: bool = True,
         auto_update_mtime: bool = True,
         is_utc: bool = False,
         config_path: Path | None = None,
@@ -39,6 +41,7 @@ class ConvertWorker(QThread):
         self.files = files
         self.output_dir = output_dir
         self.enrich_netease = enrich_netease
+        self.enable_replaygain = enable_replaygain
         self.auto_update_mtime = auto_update_mtime
         self.is_utc = is_utc
         self.config_path = config_path or get_default_config_path()
@@ -60,6 +63,7 @@ class ConvertWorker(QThread):
             self.output_dir.mkdir(parents=True, exist_ok=True)
         processor = BatchProcessor()
         processed_albums: dict[tuple[str, str], list[tuple[Path, int]]] = {}
+        converted_outputs: list[Path] = []
         failed_items: list[dict[str, Any]] = []
         checkpoint_mtime: float | None = None
         completed_count = 0
@@ -142,6 +146,7 @@ class ConvertWorker(QThread):
                 else:
                     item_dict["status"] = "success"
                     completed_count += 1
+                    converted_outputs.append(result.output)
 
                     # Track file mtime for incremental checkpointing
                     file_mtime = file.stat().st_mtime
@@ -183,12 +188,33 @@ class ConvertWorker(QThread):
                 self.sig_log.emit(log_msg, "error")
 
         # Multi-disc albums post-processing
-        if processed_albums:
+        if processed_albums and not self._is_cancelled:
             self.sig_log.emit("正在校验与修正多碟片专辑 DISCTOTAL...", "info")
             try:
                 processor.post_process_albums(processed_albums)
             except Exception as e:
                 self.sig_log.emit(f"多碟片专辑修正异常: {e}", "warning")
+
+        # ReplayGain 2.0 (EBU R128 + True Peak) post-processing
+        if self.enable_replaygain and converted_outputs and not self._is_cancelled:
+            try:
+                from core.replaygain import process_replaygain_for_outputs
+
+                rg_updated, rg_errors = process_replaygain_for_outputs(
+                    converted_outputs=converted_outputs,
+                    cancel_check=self.is_cancelled,
+                    progress_cb=lambda cur, tot, msg: self.sig_phase_progress.emit(msg, cur, tot),
+                    log_cb=lambda msg, lvl: self.sig_log.emit(msg, lvl),
+                )
+                if not self._is_cancelled:
+                    summary_lvl = "warning" if rg_errors > 0 else "success"
+                    self.sig_log.emit(
+                        f"[ReplayGain] 响度增益处理完成: 更新 {rg_updated} 首"
+                        + (f"，异常 {rg_errors} 首" if rg_errors > 0 else ""),
+                        summary_lvl,
+                    )
+            except Exception as e:
+                self.sig_log.emit(f"[ReplayGain] 响度计算异常: {e}", "warning")
 
         # Manage fail.json in application directory
         app_dir = self.config_path.parent

@@ -406,6 +406,13 @@ class MainWindow(QMainWindow):
         self.chk_enrich.toggled.connect(self._on_config_changed)
         opts_row1.addWidget(self.chk_enrich)
 
+        self.chk_replaygain = QCheckBox("计算响度增益 (ReplayGain 2.0)")
+        self.chk_replaygain.setToolTip(
+            "使用 EBU R128 算法与 True Peak 计算单曲/专辑增益，并自动匹配输出目录中同专辑艺术家和专辑的历史曲目"
+        )
+        self.chk_replaygain.toggled.connect(self._on_config_changed)
+        opts_row1.addWidget(self.chk_replaygain)
+
         self.chk_only_failed = QCheckBox("仅处理失败项")
         self.chk_only_failed.toggled.connect(self._on_only_failed_toggled)
         opts_row1.addWidget(self.chk_only_failed)
@@ -600,6 +607,7 @@ class MainWindow(QMainWindow):
 
             self.chk_recursive.setChecked(bool(self.config.get("recursive", True)))
             self.chk_enrich.setChecked(bool(self.config.get("enrich_netease", True)))
+            self.chk_replaygain.setChecked(bool(self.config.get("enable_replaygain", True)))
             self.chk_auto_mtime.setChecked(bool(self.config.get("auto_update_mtime", True)))
             self.chk_only_failed.setChecked(bool(self.config.get("only_process_failed", False)))
 
@@ -642,6 +650,7 @@ class MainWindow(QMainWindow):
             "output_dir": output_dir,
             "recursive": self.chk_recursive.isChecked(),
             "enrich_netease": self.chk_enrich.isChecked(),
+            "enable_replaygain": self.chk_replaygain.isChecked(),
             "sort_by": sort_by,
             "enable_mtime_filter": self.chk_mtime_filter.isChecked(),
             "process_after_mtime": mtime_str,
@@ -942,12 +951,14 @@ class MainWindow(QMainWindow):
             files=files,
             output_dir=output_dir,
             enrich_netease=self.chk_enrich.isChecked(),
+            enable_replaygain=self.chk_replaygain.isChecked(),
             auto_update_mtime=self.chk_auto_mtime.isChecked(),
             is_utc=is_utc,
             config_path=self.config_path,
         )
         self.worker.sig_batch_start.connect(self._on_worker_batch_start)
         self.worker.sig_item_update.connect(self._on_worker_item_update)
+        self.worker.sig_phase_progress.connect(self._on_worker_phase_progress)
         self.worker.sig_log.connect(self._append_log)
         self.worker.sig_batch_finished.connect(self._on_worker_batch_finished)
         self.worker.start()
@@ -961,6 +972,12 @@ class MainWindow(QMainWindow):
     def _on_worker_batch_start(self, total: int) -> None:
         self.progress_bar.setRange(0, total)
         self.progress_bar.setValue(0)
+
+    def _on_worker_phase_progress(self, status_text: str, current: int, total: int) -> None:
+        self.lbl_status.setText(status_text)
+        if total > 0:
+            self.progress_bar.setRange(0, total)
+            self.progress_bar.setValue(min(current, total))
 
     def _on_worker_item_update(
         self, item_dict: dict, completed: int, total: int, log_msg: str
@@ -1042,7 +1059,8 @@ class MainWindow(QMainWindow):
         self.btn_start.setEnabled(True)
         self.btn_precheck.setEnabled(True)
         self.btn_cancel.setEnabled(False)
-        self.progress_bar.setValue(total)
+        self.progress_bar.setRange(0, max(total, 1))
+        self.progress_bar.setValue(max(total, 1))
 
         fail_count = len(failed_items)
         self.lbl_counts.setText(f"总计 {total} · 成功 {success} · 失败 {fail_count}")

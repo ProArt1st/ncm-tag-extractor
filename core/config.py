@@ -13,6 +13,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "output_dir": "",
     "recursive": True,
     "enrich_netease": True,
+    "enable_replaygain": True,
     "sort_by": "name",
     "enable_mtime_filter": False,
     "process_after_mtime": "",
