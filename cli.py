@@ -32,7 +32,7 @@ from core.replaygain import (
     read_replaygain_tags,
 )
 
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 
 CLI_SUBCOMMANDS = {"convert", "replaygain", "rg", "inspect"}
 CLI_TOP_FLAGS = {"-h", "--help", "-V", "--version"}
@@ -399,10 +399,12 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         }
 
         try:
-            if file.suffix.lower() == ".ncm":
-                result = processor.decode_file(file, target_out_dir, enrich_netease)
-            else:
-                result = processor.process_audio_file(file, target_out_dir, enrich_netease)
+            ctx = contextlib.redirect_stdout(sys.stderr) if (as_json or quiet) else contextlib.nullcontext()
+            with ctx:
+                if file.suffix.lower() == ".ncm":
+                    result = processor.decode_file(file, target_out_dir, enrich_netease)
+                else:
+                    result = processor.process_audio_file(file, target_out_dir, enrich_netease)
 
             tags = dict(result.netease_tags or {})
             if not tags and result.output.is_file():
